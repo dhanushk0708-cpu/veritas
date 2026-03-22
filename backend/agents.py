@@ -439,15 +439,22 @@ Return JSON:
         src_url = original.get("url", src_url)
         domain = extract_domain(src_url)
         authority = score_source_authority(src_url)
-        stance = analysis.get("stance", "neutral").lower()
+        raw_stance = analysis.get("stance", "neutral").lower().strip()
+        # Normalize stance values (LLM may return "support" or "supports", etc.)
+        if raw_stance in ("support", "supports", "supporting", "confirm", "confirms", "true"):
+            stance = "supports"
+        elif raw_stance in ("contradict", "contradicts", "contradicting", "refute", "refutes", "deny", "denies", "false"):
+            stance = "contradicts"
+        else:
+            stance = "neutral"
         strength = analysis.get("strength", "moderate").lower()
         strength_multiplier = {"strong": 1.0, "moderate": 0.6, "weak": 0.3}.get(strength, 0.5)
         effective_authority = authority * strength_multiplier
         prior = confidence
         if stance == "supports":
-            confidence = confidence + (1 - confidence) * effective_authority * 0.3
+            confidence = confidence + (1 - confidence) * effective_authority * 0.4
         elif stance == "contradicts":
-            confidence = confidence - confidence * effective_authority * 0.3
+            confidence = confidence - confidence * effective_authority * 0.4
         confidence = max(0.01, min(0.99, confidence))
         bayesian_trail.append({
             "source": domain or src_url[:40], "authority": round(authority, 2),

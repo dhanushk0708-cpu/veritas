@@ -4,18 +4,32 @@ VERITAS Pydantic Models — Complete data structures for the entire system
 
 from __future__ import annotations
 
-from typing import Optional
+from typing import Literal, Optional
 from pydantic import BaseModel, Field
 
 
 # ── Input ─────────────────────────────────────────────────────────────────────
 
+class MediaAttachment(BaseModel):
+    id: str
+    kind: Literal["image", "screenshot", "audio", "video", "document"] = "image"
+    name: str
+    mime_type: str
+    data: str
+    size: Optional[int] = None
+
+
 class InputRequest(BaseModel):
     text: Optional[str] = None
     url: Optional[str] = None
+    video_url: Optional[str] = None
+    video_platform: Optional[Literal["youtube"]] = None
     voice_transcript: Optional[str] = None
     source_language: Optional[str] = "en"
     output_language: Optional[str] = "en"
+    fast_mode: Optional[bool] = None
+    verification_mode: Literal["fast", "balanced", "deep"] = "deep"
+    attachments: list[MediaAttachment] = Field(default_factory=list)
 
 
 # ── Claims ────────────────────────────────────────────────────────────────────
@@ -27,6 +41,8 @@ class Claim(BaseModel):
     depends_on: list[int] = Field(default_factory=list)
     is_temporal: bool = False
     temporal_context: Optional[str] = None
+    claim_origin: Optional[str] = None
+    source_hint: Optional[str] = None
 
 
 # ── Evidence ──────────────────────────────────────────────────────────────────
@@ -39,6 +55,10 @@ class SourceEvidence(BaseModel):
     authority_score: float
     stance: str = "neutral"  # supports | contradicts | neutral
     is_independent: bool = True
+    strength: str = "moderate"
+    source_type: str = "secondary"
+    source_family: str = ""
+    recency_score: float = 0.5
 
 
 class BayesianUpdate(BaseModel):
@@ -72,6 +92,15 @@ class ClaimVerdict(BaseModel):
     surgery: Optional[ClaimSurgery] = None
     temporal_analysis: Optional[dict] = None
     cascade_warning: Optional[str] = None
+    evidence_quality: dict = Field(default_factory=dict)
+    reasoning: str = ""
+    needs_more_evidence: bool = False
+    supporting_sources_count: int = 0
+    contradicting_sources_count: int = 0
+    official_source_used: bool = False
+    evidence_tier: str = "weak"
+    provider_path: str = ""
+    decision_reason: str = ""
 
 
 # ── Cognitive Bias ────────────────────────────────────────────────────────────
@@ -97,13 +126,21 @@ class AITextDetection(BaseModel):
 # ── Media Forensics ──────────────────────────────────────────────────────────
 
 class MediaForensic(BaseModel):
-    image_url: str
+    name: str = ""
+    kind: str = "image"
+    mime_type: Optional[str] = None
     ai_probability: float = 0.0
+    ocr_confidence: float = 0.0
+    media_type: Optional[str] = None
+    vision_used: bool = False
+    text_recovery_mode: Optional[str] = None
+    extraction_notes: list[str] = Field(default_factory=list)
     metadata_flags: list[str] = Field(default_factory=list)
     visual_artifacts: list[str] = Field(default_factory=list)
     reverse_search_result: str = ""
     verdict: str = "UNKNOWN"
     confidence: float = 0.0
+    notes: str = ""
 
 
 # ── Self-Audit ────────────────────────────────────────────────────────────────
@@ -189,6 +226,7 @@ class DebunkPackage(BaseModel):
 class FullReport(BaseModel):
     input_text: str
     input_url: Optional[str] = None
+    video_url: Optional[str] = None
     detected_language: str = "en"
     claims: list[Claim] = Field(default_factory=list)
     verdicts: list[ClaimVerdict] = Field(default_factory=list)
@@ -198,3 +236,16 @@ class FullReport(BaseModel):
     self_audit: list[SelfAuditResult] = Field(default_factory=list)
     overall_accuracy_score: float = 0.0
     summary: str = ""
+    statistics: dict = Field(default_factory=dict)
+    scaling: dict = Field(default_factory=dict)
+    verification_mode: Literal["fast", "balanced", "deep"] = "deep"
+    fast_mode: bool = False
+    fast_mode_stats: dict = Field(default_factory=dict)
+    provider_status: dict = Field(default_factory=dict)
+    report_generation_mode: str = "structured"
+    truth_battles: list[dict] = Field(default_factory=list)
+    progressive_report: dict = Field(default_factory=dict)
+    evidence_wall: dict = Field(default_factory=dict)
+    video_intel: list[dict] = Field(default_factory=list)
+    verification_timeline: list[dict] = Field(default_factory=list)
+    transparency_steps: list[str] = Field(default_factory=list)

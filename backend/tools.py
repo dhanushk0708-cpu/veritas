@@ -186,6 +186,13 @@ async def search_tavily(query: str, max_results: int = 8) -> list[dict]:
                     "raw_content": (item.get("raw_content") or "")[:3000],
                 })
             return results
+        except httpx.HTTPStatusError as exc:
+            last_exc = exc
+            status_code = exc.response.status_code if exc.response is not None else None
+            if status_code and 400 <= status_code < 500 and status_code != 429:
+                print(f"[Tavily] Client error {status_code}; skipping retries and using fallback search.")
+                return []
+            await asyncio.sleep(2 ** attempt)
         except Exception as exc:
             last_exc = exc
             await asyncio.sleep(2 ** attempt)
@@ -222,6 +229,13 @@ async def search_tavily_dated(
                 "published_date": item.get("published_date", ""),
             })
         return results
+    except httpx.HTTPStatusError as exc:
+        status_code = exc.response.status_code if exc.response is not None else None
+        if status_code and 400 <= status_code < 500 and status_code != 429:
+            print(f"[Tavily dated] Client error {status_code}; skipping dated Tavily search.")
+            return []
+        print(f"[Tavily dated] Search failed: {exc}")
+        return []
     except Exception as exc:
         print(f"[Tavily dated] Search failed: {exc}")
         return []
@@ -233,7 +247,10 @@ async def search_tavily_dated(
 
 async def search_duckduckgo(query: str, max_results: int = 8) -> list[dict]:
     try:
-        from duckduckgo_search import DDGS
+        try:
+            from ddgs import DDGS
+        except Exception:
+            from duckduckgo_search import DDGS
         results: list[dict] = []
         with DDGS() as ddgs:
             hits = list(ddgs.text(query, max_results=max_results))

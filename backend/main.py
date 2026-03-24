@@ -20,13 +20,15 @@ from typing import Optional
 
 import agents
 from config import GEMINI_API_KEY, GROQ_API_KEY, TAVILY_API_KEY
+from media_processor import media_runtime_status
 from models import InputRequest
+from misinfo_radar import fetch_trending_claims
 from pipeline import (
     run_verification_pipeline,
     get_message_queue,
-    create_message_queue,
     remove_message_queue,
 )
+from video_processor import youtube_runtime_status
 
 
 # ═══════════════════════════════════════════════════════════════════════════════
@@ -42,6 +44,7 @@ reports_store: dict[str, dict] = {}
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
+    media_status = media_runtime_status()
     print("=" * 60)
     print("  VERITAS — Truth Warfare Engine (Phase 6)")
     print("=" * 60)
@@ -56,6 +59,14 @@ async def lifespan(app: FastAPI):
     else:
         print("  WARNING: TAVILY_API_KEY not set")
     print(f"  LLM Provider: {agents.LLM_PROVIDER}")
+    print("  WebSocket Backend: wsproto (configured for local startup)")
+    print(
+        "  OCR Runtime: "
+        f"pytesseract={media_status['pytesseract_installed']} "
+        f"opencv={media_status['opencv_installed']} "
+        f"tesseract_binary={media_status['tesseract_binary_available']}"
+    )
+    print(f"  Vision Available: {agents.vision_available()}")
     print("  Server: http://localhost:8000")
     print("  Docs:   http://localhost:8000/docs")
     print()
@@ -105,13 +116,25 @@ async def _run_pipeline_background(job_id: str, request: InputRequest):
             collected_messages.append(msg)
             store["stream_messages"] = list(collected_messages)
 
+        if "verification_mode" in request.model_fields_set:
+            verification_mode = request.verification_mode
+        elif "fast_mode" in request.model_fields_set:
+            verification_mode = "fast" if request.fast_mode else "balanced"
+        else:
+            verification_mode = "deep"
+
         report = await run_verification_pipeline(
             input_text=request.text or request.voice_transcript or "",
             input_url=request.url,
+            video_url=request.video_url,
+            video_platform=request.video_platform or "youtube",
             source_language=request.source_language or "auto",
             output_language=request.output_language or "en",
             on_message=on_message,
             job_id=job_id,
+            attachments=[item.model_dump() for item in request.attachments],
+            fast_mode=verification_mode == "fast",
+            verification_mode=verification_mode,
         )
         store["report"] = report
         store["status"] = "complete"
@@ -159,10 +182,9 @@ async def root():
 
 @app.post("/api/verify")
 async def start_verification(request: InputRequest):
-    if not request.text and not request.url and not request.voice_transcript:
-        raise HTTPException(status_code=400, detail="Provide text, url, or voice_transcript")
-    if agents.LLM_PROVIDER == "none":
-        raise HTTPException(status_code=503, detail="No LLM provider. Set GROQ_API_KEY in .env")
+    if not request.text and not request.url and not request.video_url and not request.voice_transcript:
+        if not request.attachments:
+            raise HTTPException(status_code=400, detail="Provide text, url, video_url, voice_transcript, or attachments")
 
     job_id = str(uuid.uuid4())
     reports_store[job_id] = {
@@ -188,11 +210,9 @@ async def start_batch_verification(request: BatchRequest):
         raise HTTPException(status_code=400, detail="No items provided")
     if len(request.items) > 10:
         raise HTTPException(status_code=400, detail="Maximum 10 items per batch")
-    if agents.LLM_PROVIDER == "none":
-        raise HTTPException(status_code=503, detail="No LLM provider configured")
     job_ids = []
     for item in request.items:
-        if not item.text and not item.url and not item.voice_transcript:
+        if not item.text and not item.url and not item.video_url and not item.voice_transcript and not item.attachments:
             continue
         job_id = str(uuid.uuid4())
         reports_store[job_id] = {
@@ -272,6 +292,11 @@ async def websocket_stream(websocket: WebSocket, job_id: str):
             await websocket.send_json({"type": "error", "message": str(exc)})
         except Exception:
             pass
+
+
+@app.websocket("/api/stream-verification/{job_id}")
+async def websocket_stream_alias(websocket: WebSocket, job_id: str):
+    await websocket_stream(websocket, job_id)
 
 
 # ═══════════════════════════════════════════════════════════════════════════════
@@ -489,6 +514,8 @@ async def translate_report_endpoint(job_id: str, request: TranslateReportRequest
 
 @app.get("/api/health")
 async def health_check():
+    media_status = media_runtime_status()
+    youtube_status = youtube_runtime_status()
     return {
         "status": "healthy", "version": "6.0.0", "phase": "Phase 6",
         "active_jobs": sum(1 for s in reports_store.values() if s.get("status") == "processing"),
@@ -498,6 +525,12 @@ async def health_check():
         "groq_configured": bool(GROQ_API_KEY),
         "gemini_configured": bool(GEMINI_API_KEY),
         "tavily_configured": bool(TAVILY_API_KEY),
+        "pytesseract_installed": media_status["pytesseract_installed"],
+        "opencv_installed": media_status["opencv_installed"],
+        "tesseract_binary_available": media_status["tesseract_binary_available"],
+        "vision_available": agents.vision_available(),
+        "youtube_transcript_api_installed": youtube_status["youtube_transcript_api_installed"],
+        "websocket_backend": "wsproto",
     }
 
 
@@ -586,6 +619,15 @@ async def clear_completed_jobs():
     return {"status": "cleared", "removed_count": len(removed)}
 
 
+@app.get("/api/radar")
+async def get_misinfo_radar(limit: int = 6):
+    try:
+        items = await fetch_trending_claims(limit=limit)
+        return {"status": "success", "items": items}
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=str(exc))
+
+
 @app.exception_handler(Exception)
 async def global_exception_handler(request, exc):
     traceback.print_exc()
@@ -594,4 +636,4 @@ async def global_exception_handler(request, exc):
 
 if __name__ == "__main__":
     import uvicorn
-    uvicorn.run("main:app", host="0.0.0.0", port=8000, reload=False, log_level="info")
+    uvicorn.run("main:app", host="0.0.0.0", port=8000, reload=False, log_level="info", ws="wsproto")

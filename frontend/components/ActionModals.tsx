@@ -1,7 +1,7 @@
 "use client";
 import React, { useState, useRef } from "react";
 import { X, Download, Copy, Check, Shield, Search, Swords } from "lucide-react";
-import type { TruthShieldReport, DeepAutopsyReport, DebunkPackage } from "@/lib/api";
+import type { TruthShieldReport, DeepAutopsyReport, DebunkPackage, FullReport } from "@/lib/api";
 
 // ═══════════════════════════════════════════════════════════════════════════════
 // Shared Modal Shell
@@ -285,10 +285,12 @@ export function DeepAutopsyModal({
 
 export function DebunkArsenalModal({
   data,
+  report,
   isOpen,
   onClose,
 }: {
   data: DebunkPackage;
+  report?: FullReport | null;
   isOpen: boolean;
   onClose: () => void;
 }) {
@@ -315,6 +317,22 @@ export function DebunkArsenalModal({
     { key: "card", label: "Truth Card" },
     { key: "email", label: "Report Email" },
   ] as const;
+
+  const evidenceLinks = report
+    ? Array.from(
+        new Map(
+          report.verdicts
+            .flatMap((verdict) =>
+              verdict.sources.map((source) => ({
+                ...source,
+                claimText: verdict.claim.text,
+              })),
+            )
+            .filter((source) => Boolean(source.url))
+            .map((source) => [source.url, source]),
+        ).values(),
+      ).slice(0, 10)
+    : [];
 
   return (
     <ModalShell isOpen={isOpen} onClose={onClose} title="Debunk Arsenal" icon={<Swords className="w-5 h-5 text-rose-400" />}>
@@ -353,6 +371,34 @@ export function DebunkArsenalModal({
               </ul>
             </div>
           )}
+
+          <div>
+            <h4 className="text-sm font-semibold">Evidence URLs</h4>
+            <div className="mt-3 space-y-3">
+              {evidenceLinks.length === 0 && (
+                <div className="bg-gray-800/50 border border-gray-700 rounded-lg p-4 text-sm text-gray-400">
+                  No evidence URLs are available in this report yet.
+                </div>
+              )}
+              {evidenceLinks.map((source) => (
+                <a
+                  key={source.url}
+                  href={source.url}
+                  target="_blank"
+                  rel="noreferrer"
+                  className="block rounded-lg border border-gray-700 bg-gray-800/50 p-4 transition hover:border-blue-500/40 hover:bg-gray-800"
+                >
+                  <div className="flex flex-wrap items-center justify-between gap-3">
+                    <p className="text-sm font-medium text-gray-100">{source.title || source.domain}</p>
+                    <span className="text-[10px] uppercase tracking-[0.2em] text-gray-400">{source.stance}</span>
+                  </div>
+                  <p className="mt-2 text-[11px] text-blue-300 break-all">{source.url}</p>
+                  <p className="mt-2 text-xs text-gray-400">Relevant claim: {source.claimText}</p>
+                  {source.snippet && <p className="mt-2 text-xs text-gray-300">{source.snippet}</p>}
+                </a>
+              ))}
+            </div>
+          </div>
         </div>
       )}
 

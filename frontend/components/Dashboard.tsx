@@ -1,402 +1,323 @@
 "use client";
-import React, { useState } from "react";
-import {
-  ChevronDown, ChevronRight, ExternalLink, Shield, AlertTriangle,
-  CheckCircle, XCircle, HelpCircle, Clock, Layers, Brain,
-} from "lucide-react";
-import type { FullReport, ClaimVerdict, CognitiveBias } from "@/lib/api";
-import { verdictColor, verdictBg, verdictEmoji } from "@/lib/api";
-import {
-  BayesianGauge, DependencyGraph, ManipulationRadar,
-  TruthTimeline, AIHeatmap, ScoreGauge,
-} from "./Visualizations";
+
+import { useState } from "react";
+import { Brain, FileSearch, Globe2, ShieldAlert } from "lucide-react";
+import type { ClaimVerdict, DebunkPackage, FullReport, RadarItem, StreamMessage } from "@/lib/api";
+import { generateDebunk, verdictColor } from "@/lib/api";
+import { DebunkArsenalModal } from "@/components/ActionModals";
+import EvidenceWall from "@/components/EvidenceWall";
+import FastModeIndicator from "@/components/FastModeIndicator";
+import MisinfoRadar from "@/components/MisinfoRadar";
+import StoryPanel from "@/components/StoryPanel";
+import TruthBattleArena from "@/components/TruthBattleArena";
+import VerificationStream from "@/components/VerificationStream";
 
 interface DashboardProps {
-  report: FullReport;
+  jobId: string | null;
+  report: FullReport | null;
+  messages: StreamMessage[];
+  radar: RadarItem[];
+  radarLoading: boolean;
 }
 
-export default function Dashboard({ report }: DashboardProps) {
-  const { verdicts, claims, cognitive_biases, ai_text_detection, media_forensics, self_audit } = report;
-  const stats = report.statistics || {};
+export default function Dashboard({ jobId, report, messages, radar, radarLoading }: DashboardProps) {
+  const [debunkOpen, setDebunkOpen] = useState(false);
+  const [debunkLoading, setDebunkLoading] = useState(false);
+  const [debunkError, setDebunkError] = useState<string | null>(null);
+  const [debunkData, setDebunkData] = useState<DebunkPackage | null>(null);
 
-  return (
-    <div className="space-y-6 animate-fade-in">
-      {/* ── Overall Score Banner ─────────────────────────────────────── */}
-      <div className="bg-gray-900 border border-gray-800 rounded-xl p-6">
-        <div className="flex flex-col md:flex-row items-center gap-6">
-          <ScoreGauge score={report.overall_accuracy_score} size={140} label="Accuracy" />
-          <div className="flex-1 space-y-3">
-            <h2 className="text-xl font-bold">Verification Report</h2>
-            <p className="text-gray-300 text-sm">{report.summary}</p>
-            <div className="flex flex-wrap gap-3 text-sm">
-              <Badge color="green">{stats.true_count || 0} True</Badge>
-              <Badge color="red">{stats.false_count || 0} False</Badge>
-              <Badge color="amber">{stats.partial_count || 0} Partial</Badge>
-              <Badge color="gray">{stats.unverifiable_count || 0} Unverifiable</Badge>
-              {stats.cascade_failures > 0 && (
-                <Badge color="rose">⚠ {stats.cascade_failures} Cascade</Badge>
-              )}
-            </div>
-            <div className="flex flex-wrap gap-2 text-xs text-gray-400">
-              <span>Language: {report.detected_language}</span>
-              {ai_text_detection?.overall_score > 50 && (
-                <span className="text-orange-400">
-                  ⚠ AI-generated: {ai_text_detection.overall_score}%
-                </span>
-              )}
-            </div>
-          </div>
-        </div>
-      </div>
-
-      {/* ── Original Text with Highlighted Claims ────────────────────── */}
-      <div className="bg-gray-900 border border-gray-800 rounded-xl p-6">
-        <h3 className="text-lg font-semibold mb-4 flex items-center gap-2">
-          <Layers className="w-5 h-5 text-blue-400" /> Original Text
-        </h3>
-        <HighlightedText text={report.input_text} verdicts={verdicts} />
-        <div className="flex gap-4 mt-3 text-xs text-gray-500">
-          <span className="flex items-center gap-1"><span className="w-3 h-1 bg-green-500 rounded" /> True</span>
-          <span className="flex items-center gap-1"><span className="w-3 h-1 bg-red-500 rounded" /> False</span>
-          <span className="flex items-center gap-1"><span className="w-3 h-1 bg-amber-500 rounded" /> Partial</span>
-          <span className="flex items-center gap-1"><span className="w-3 h-1 bg-gray-500 rounded" /> Unverifiable</span>
-        </div>
-      </div>
-
-      {/* ── Dependency Graph ─────────────────────────────────────────── */}
-      {claims.length > 1 && (
-        <div className="bg-gray-900 border border-gray-800 rounded-xl p-6">
-          <h3 className="text-lg font-semibold mb-4">Claim Dependency Graph</h3>
-          <DependencyGraph claims={claims} verdicts={verdicts} />
-        </div>
-      )}
-
-      {/* ── Claim Cards ──────────────────────────────────────────────── */}
-      <div className="space-y-3">
-        <h3 className="text-lg font-semibold">Claim Verdicts</h3>
-        {verdicts.map((v, i) => (
-          <ClaimCard key={i} verdict={v} />
-        ))}
-      </div>
-
-      {/* ── Visualizations Row ───────────────────────────────────────── */}
-      <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
-        {/* Cognitive Bias Radar */}
-        {cognitive_biases && cognitive_biases.length > 0 && (
-          <div className="bg-gray-900 border border-gray-800 rounded-xl p-6">
-            <h3 className="text-sm font-semibold mb-3 flex items-center gap-2">
-              <Brain className="w-4 h-4 text-purple-400" /> Manipulation Radar
-            </h3>
-            <ManipulationRadar biases={cognitive_biases} />
-            <div className="mt-3 space-y-2">
-              {cognitive_biases.map((b, i) => (
-                <div key={i} className="text-xs border border-gray-700 rounded p-2">
-                  <div className="flex justify-between">
-                    <span className="font-medium text-purple-300">{b.bias_type}</span>
-                    <span className="text-gray-400">{b.score}/10</span>
-                  </div>
-                  <p className="text-gray-400 mt-1 italic">&ldquo;{b.excerpt.substring(0, 80)}...&rdquo;</p>
-                </div>
-              ))}
-            </div>
-          </div>
-        )}
-
-        {/* AI Text Detection */}
-        {ai_text_detection && (
-          <div className="bg-gray-900 border border-gray-800 rounded-xl p-6">
-            <h3 className="text-sm font-semibold mb-3">AI Text Detection</h3>
-            <div className="flex items-center gap-4 mb-4">
-              <ScoreGauge
-                score={ai_text_detection.overall_score || 0}
-                size={90}
-                label="AI Prob"
-              />
-              <div className="text-sm space-y-1">
-                <p className="text-gray-300">{ai_text_detection.verdict || "Unknown"}</p>
-                <p className="text-xs text-gray-400">
-                  Model guess: {ai_text_detection.likely_model || "unknown"}
-                </p>
-              </div>
-            </div>
-            <AIHeatmap paragraphScores={ai_text_detection.per_paragraph_scores || []} />
-          </div>
-        )}
-      </div>
-
-      {/* ── Media Forensics ──────────────────────────────────────────── */}
-      {media_forensics && media_forensics.length > 0 && (
-        <div className="bg-gray-900 border border-gray-800 rounded-xl p-6">
-          <h3 className="text-sm font-semibold mb-4">Media Forensics</h3>
-          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4">
-            {media_forensics.map((mf, i) => (
-              <div
-                key={i}
-                className={`border rounded-lg overflow-hidden ${
-                  mf.ai_probability > 50 ? "border-red-500/50" : "border-green-500/50"
-                }`}
-              >
-                <div className="h-32 bg-gray-800 flex items-center justify-center overflow-hidden">
-                  <img
-                    src={mf.image_url}
-                    alt={`Image ${i + 1}`}
-                    className="max-h-full max-w-full object-contain"
-                    onError={(e) => {
-                      (e.target as HTMLImageElement).src = "";
-                      (e.target as HTMLImageElement).alt = "Failed to load";
-                    }}
-                  />
-                </div>
-                <div className="p-3 space-y-1">
-                  <div className="flex justify-between text-xs">
-                    <span className="text-gray-400">{mf.verdict}</span>
-                    <span className={mf.ai_probability > 50 ? "text-red-400" : "text-green-400"}>
-                      {mf.ai_probability}% AI
-                    </span>
-                  </div>
-                  {mf.metadata_flags.length > 0 && (
-                    <p className="text-[10px] text-gray-500">{mf.metadata_flags.join(", ")}</p>
-                  )}
-                  <p className="text-[10px] text-gray-500">{mf.reverse_search_result}</p>
-                </div>
-              </div>
-            ))}
-          </div>
-        </div>
-      )}
-
-      {/* ── Self-Audit ───────────────────────────────────────────────── */}
-      {self_audit && self_audit.length > 0 && (
-        <div className="bg-gray-900 border border-gray-800 rounded-xl p-6">
-          <h3 className="text-sm font-semibold mb-3">Self-Audit (Hallucination Honeypot)</h3>
-          <div className="space-y-2">
-            {self_audit.map((a, i) => (
-              <div
-                key={i}
-                className={`flex items-center gap-3 text-xs px-3 py-2 rounded border ${
-                  a.passed ? "border-green-500/30 bg-green-500/5" : "border-red-500/30 bg-red-500/5"
-                }`}
-              >
-                {a.passed ? (
-                  <CheckCircle className="w-4 h-4 text-green-400 shrink-0" />
-                ) : (
-                  <XCircle className="w-4 h-4 text-red-400 shrink-0" />
-                )}
-                <span className="font-medium">{a.test_name}</span>
-                <span className="text-gray-500 ml-auto">
-                  Expected: {a.expected} | Got: {a.actual}
-                </span>
-              </div>
-            ))}
-          </div>
-        </div>
-      )}
-    </div>
-  );
-}
-
-// ═══════════════════════════════════════════════════════════════════════════════
-// Sub-components
-// ═══════════════════════════════════════════════════════════════════════════════
-
-function Badge({ color, children }: { color: string; children: React.ReactNode }) {
-  const colorMap: Record<string, string> = {
-    green: "bg-green-500/10 text-green-400 border-green-500/30",
-    red: "bg-red-500/10 text-red-400 border-red-500/30",
-    amber: "bg-amber-500/10 text-amber-400 border-amber-500/30",
-    gray: "bg-gray-500/10 text-gray-400 border-gray-500/30",
-    rose: "bg-rose-500/10 text-rose-400 border-rose-500/30",
-  };
-  return (
-    <span className={`px-2 py-0.5 rounded-full border text-xs font-medium ${colorMap[color] || colorMap.gray}`}>
-      {children}
-    </span>
-  );
-}
-
-function HighlightedText({ text, verdicts }: { text: string; verdicts: ClaimVerdict[] }) {
-  if (!text || !verdicts.length) return <p className="text-gray-300 text-sm whitespace-pre-wrap">{text}</p>;
-
-  let highlighted = text;
-  const sortedVerdicts = [...verdicts].sort(
-    (a, b) => b.claim.text.length - a.claim.text.length
-  );
-
-  const segments: { text: string; verdict?: string }[] = [];
-  let remaining = text;
-
-  // Simple approach: find and mark claim texts
-  for (const v of sortedVerdicts) {
-    const idx = remaining.indexOf(v.claim.text.substring(0, 50));
-    if (idx >= 0) {
-      // Found a rough match
+  async function handleOpenDebunk() {
+    if (!jobId) {
+      return;
+    }
+    setDebunkOpen(true);
+    if (debunkData || debunkLoading) {
+      return;
+    }
+    setDebunkLoading(true);
+    setDebunkError(null);
+    try {
+      const data = await generateDebunk(jobId);
+      setDebunkData(data);
+    } catch (error) {
+      setDebunkError(error instanceof Error ? error.message : "Unable to generate corrected article");
+    } finally {
+      setDebunkLoading(false);
     }
   }
 
-  // Fallback: just show the text with a note
   return (
-    <div className="text-sm text-gray-300 whitespace-pre-wrap leading-relaxed max-h-60 overflow-y-auto">
-      {text.substring(0, 2000)}
-      {text.length > 2000 && <span className="text-gray-500">... [truncated]</span>}
-    </div>
-  );
-}
-
-function ClaimCard({ verdict }: { verdict: ClaimVerdict }) {
-  const [expanded, setExpanded] = useState(false);
-  const [activeTab, setActiveTab] = useState<"evidence" | "bayes" | "surgery" | "timeline">("evidence");
-
-  const { claim, confidence, bayesian_trail, sources, surgery, temporal_analysis, cascade_warning } = verdict;
-  const color = verdictColor(verdict.verdict);
-
-  return (
-    <div
-      className={`border rounded-xl overflow-hidden animate-slide-up ${verdictBg(verdict.verdict)}`}
-      style={{ borderColor: `${color}40` }}
-    >
-      {/* Header */}
-      <button
-        onClick={() => setExpanded(!expanded)}
-        className="w-full flex items-center gap-3 px-4 py-3 text-left hover:bg-white/5 transition"
-      >
-        <span className="text-lg">{verdictEmoji(verdict.verdict)}</span>
-        <div className="flex-1 min-w-0">
-          <div className="flex items-center gap-2">
-            <span className="text-xs font-bold uppercase tracking-wide" style={{ color }}>
-              {verdict.verdict}
-            </span>
-            <span className="text-xs text-gray-500">#{claim.id} · {claim.category}</span>
-            {claim.is_temporal && <Clock className="w-3 h-3 text-amber-400" />}
+    <div className="space-y-5">
+      <div className="rounded-[2rem] border border-slate-800 bg-[radial-gradient(circle_at_top,rgba(56,189,248,0.16),transparent_45%),linear-gradient(180deg,rgba(2,6,23,0.98),rgba(15,23,42,0.98))] p-6 shadow-[0_24px_80px_rgba(2,6,23,0.55)]">
+        <p className="text-xs uppercase tracking-[0.4em] text-cyan-200/55">Truth Command Center</p>
+        <div className="mt-4 grid gap-4 lg:grid-cols-[1.1fr_0.9fr]">
+          <div>
+            <h1 className="text-3xl font-semibold tracking-tight text-white">VERITAS War Room</h1>
+            <p className="mt-3 max-w-2xl text-sm leading-7 text-slate-300">
+              Large text, screenshots, and multi-claim narratives are routed through a retrieval-first verification
+              pipeline with visible source provenance, contradiction checks, adversarial debate, and an evidence graph.
+            </p>
           </div>
-          <p className="text-sm text-gray-200 mt-0.5 truncate">{claim.text}</p>
+          <FastModeIndicator report={report} messages={messages} />
         </div>
-        {/* Confidence bar */}
-        <div className="w-20 shrink-0">
-          <div className="text-xs text-right mb-0.5" style={{ color }}>
-            {Math.round(confidence * 100)}%
-          </div>
-          <div className="h-1.5 bg-gray-700 rounded-full overflow-hidden">
-            <div
-              className="h-full rounded-full"
-              style={{ width: `${confidence * 100}%`, background: color }}
-            />
-          </div>
-        </div>
-        {expanded ? <ChevronDown className="w-4 h-4 text-gray-400" /> : <ChevronRight className="w-4 h-4 text-gray-400" />}
-      </button>
+      </div>
 
-      {/* Cascade warning */}
-      {cascade_warning && (
-        <div className="mx-4 mb-2 px-3 py-2 bg-red-500/10 border border-red-500/30 rounded text-xs text-red-300 flex items-start gap-2">
-          <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" />
-          <span>{cascade_warning}</span>
-        </div>
-      )}
+      <div className="grid gap-5 xl:grid-cols-[0.95fr_1.05fr]">
+        <MisinfoRadar items={radar} loading={radarLoading} />
+        <VerificationStream messages={messages} report={report} />
+      </div>
 
-      {/* Expanded content */}
-      {expanded && (
-        <div className="border-t border-gray-800">
-          {/* Tabs */}
-          <div className="flex border-b border-gray-800">
-            {(["evidence", "bayes", ...(surgery ? ["surgery"] as const : []), ...(temporal_analysis ? ["timeline"] as const : [])] as const).map(
-              (tab) => (
-                <button
-                  key={tab}
-                  onClick={() => setActiveTab(tab)}
-                  className={`px-4 py-2 text-xs font-medium capitalize transition ${
-                    activeTab === tab
-                      ? "text-blue-400 border-b-2 border-blue-400"
-                      : "text-gray-500 hover:text-gray-300"
-                  }`}
-                >
-                  {tab}
-                </button>
-              )
-            )}
+      {report && (
+        <>
+          <div className="grid gap-4 md:grid-cols-2 xl:grid-cols-4">
+            <StatCard label="Accuracy" value={`${Math.round(report.overall_accuracy_score)}%`} icon={<ShieldAlert className="h-5 w-5" />} tone="emerald" />
+            <StatCard label="Claims" value={`${report.statistics.total_claims}`} icon={<FileSearch className="h-5 w-5" />} tone="cyan" />
+            <StatCard label="Language" value={report.detected_language.toUpperCase()} icon={<Globe2 className="h-5 w-5" />} tone="amber" />
+            <StatCard label="AI Probability" value={`${report.ai_text_detection?.overall_score || 0}%`} icon={<Brain className="h-5 w-5" />} tone="violet" />
           </div>
 
-          <div className="p-4">
-            {activeTab === "evidence" && (
-              <div className="space-y-2">
-                {sources.length === 0 && <p className="text-gray-500 text-xs">No sources found</p>}
-                {sources.map((s, i) => (
-                  <div key={i} className="flex items-start gap-3 text-xs border border-gray-800 rounded p-2">
-                    <div
-                      className={`px-1.5 py-0.5 rounded text-[10px] font-bold uppercase ${
-                        s.stance === "supports"
-                          ? "bg-green-500/20 text-green-400"
-                          : s.stance === "contradicts"
-                          ? "bg-red-500/20 text-red-400"
-                          : "bg-gray-500/20 text-gray-400"
-                      }`}
-                    >
-                      {s.stance}
-                    </div>
-                    <div className="flex-1 min-w-0">
-                      <div className="flex items-center gap-2">
-                        <span className="font-medium text-gray-200">{s.domain}</span>
-                        <span className="text-gray-500">authority: {s.authority_score}</span>
-                        <a
-                          href={s.url}
-                          target="_blank"
-                          rel="noopener noreferrer"
-                          className="text-blue-400 hover:text-blue-300"
-                        >
-                          <ExternalLink className="w-3 h-3" />
-                        </a>
+          <div className="grid gap-5 xl:grid-cols-[1fr_0.95fr]">
+            <div className="rounded-3xl border border-slate-800 bg-slate-950/80 p-5">
+              <p className="text-xs uppercase tracking-[0.3em] text-slate-500">Claims List</p>
+              <h3 className="mt-2 text-lg font-semibold text-white">Priority claims</h3>
+              <div className="mt-5 space-y-3">
+                {report.verdicts.map((verdict) => (
+                  <div key={verdict.claim.id} className="rounded-2xl border border-white/8 bg-white/[0.03] p-4">
+                    <div className="flex flex-wrap items-center justify-between gap-3">
+                      <div>
+                        <p className="text-xs uppercase tracking-[0.22em] text-slate-500">Claim {verdict.claim.id}</p>
+                        <p className="mt-1 text-sm text-white">{verdict.claim.text}</p>
                       </div>
-                      <p className="text-gray-400 mt-0.5">{s.snippet.substring(0, 200)}</p>
+                      <div className="text-right">
+                        <p className="text-sm font-semibold" style={{ color: verdictColor(verdict.verdict) }}>
+                          {verdict.verdict}
+                        </p>
+                        <p className="text-xs text-slate-400">{Math.round(verdict.confidence * 100)}% confidence</p>
+                      </div>
                     </div>
+                    <div className="mt-3 flex flex-wrap gap-2 text-xs text-slate-400">
+                      <span>{verdict.sources.length} sources</span>
+                      <span>{verdict.supporting_sources_count || 0} support</span>
+                      <span>{verdict.contradicting_sources_count || 0} contradict</span>
+                      {verdict.evidence_quality?.quality_grade && <span>Evidence {verdict.evidence_quality.quality_grade}</span>}
+                      {verdict.official_source_used && <Badge label="Official" tone="emerald" />}
+                      {verdict.sources.some((source) => source.is_independent) && <Badge label="Independent" tone="cyan" />}
+                      {verdict.sources.some((source) => source.source_type === "fact_checker") && <Badge label="Fact-check" tone="amber" />}
+                      {(verdict.needs_more_evidence || verdict.confidence < 0.65) && <Badge label="Low confidence" tone="rose" />}
+                      {verdict.cascade_warning && <span className="text-rose-300">Cascade risk</span>}
+                    </div>
+                    {verdict.decision_reason && <p className="mt-3 text-sm leading-6 text-slate-300">{verdict.decision_reason}</p>}
+                    <CorrectionPanel verdict={verdict} />
                   </div>
                 ))}
               </div>
-            )}
+            </div>
 
-            {activeTab === "bayes" && (
-              <BayesianGauge trail={bayesian_trail} />
-            )}
+            <TruthBattleArena battles={report.truth_battles} />
+          </div>
 
-            {activeTab === "surgery" && surgery && (
-              <div className="space-y-3">
-                {surgery.what_is_wrong && (
-                  <p className="text-xs text-red-300 bg-red-500/10 px-3 py-2 rounded">
-                    <strong>Error:</strong> {surgery.what_is_wrong}
-                  </p>
-                )}
-                <div className="bg-gray-800/50 rounded p-3 text-sm">
-                  {surgery.diff.map((seg, i) => (
-                    <span
-                      key={i}
-                      className={
-                        seg.type === "removed" ? "diff-removed" :
-                        seg.type === "added" ? "diff-added" : "diff-unchanged"
-                      }
-                    >
-                      {seg.text}{" "}
-                    </span>
+          <div className="grid gap-5 xl:grid-cols-[1.05fr_0.95fr]">
+            <EvidenceWall graph={report.evidence_wall} />
+
+            <div className="rounded-3xl border border-slate-800 bg-slate-950/80 p-5">
+              <p className="text-xs uppercase tracking-[0.3em] text-slate-500">Evidence Summary</p>
+              <h3 className="mt-2 text-lg font-semibold text-white">Case brief</h3>
+              <p className="mt-4 text-sm leading-7 text-slate-300">{report.summary}</p>
+
+              <div className="mt-5 grid gap-3 sm:grid-cols-2">
+                <MiniCard label="True" value={`${report.statistics.true_count}`} tone="emerald" />
+                <MiniCard label="False" value={`${report.statistics.false_count}`} tone="rose" />
+                <MiniCard label="Partial" value={`${report.statistics.partial_count}`} tone="amber" />
+                <MiniCard label="Unknown" value={`${report.statistics.unverifiable_count}`} tone="slate" />
+              </div>
+
+              <div className="mt-5 rounded-2xl border border-white/8 bg-black/20 p-4">
+                <p className="text-xs uppercase tracking-[0.24em] text-slate-500">Verification Provenance</p>
+                <div className="mt-3 flex flex-wrap gap-3 text-sm text-slate-300">
+                  <span>Mode {report.verification_mode}</span>
+                  <span>LLM {report.provider_status.llm_provider}</span>
+                  <span>Search {report.provider_status.search_provider}</span>
+                  <span>{report.report_generation_mode}</span>
+                </div>
+              </div>
+
+              <div className="mt-5 rounded-2xl border border-white/8 bg-black/20 p-4">
+                <p className="text-xs uppercase tracking-[0.24em] text-slate-500">Scaling Engine</p>
+                <div className="mt-3 flex flex-wrap gap-3 text-sm text-slate-300">
+                  <span>{report.scaling.chunk_count} chunks</span>
+                  <span>{report.scaling.batch_count} batches</span>
+                  <span>{report.scaling.estimated_tokens} est. tokens</span>
+                </div>
+              </div>
+
+              <div className="mt-5 rounded-2xl border border-white/8 bg-black/20 p-4">
+                <p className="text-xs uppercase tracking-[0.24em] text-slate-500">Media Intel</p>
+                <div className="mt-3 space-y-3">
+                  {report.media_forensics.length === 0 && <p className="text-sm text-slate-500">No media was attached.</p>}
+                  {report.media_forensics.map((item) => (
+                    <div key={`${item.name}-${item.kind}`} className="rounded-2xl border border-white/8 bg-white/[0.03] p-3">
+                      <div className="flex items-center justify-between gap-3">
+                        <p className="text-sm font-medium text-white">{item.name}</p>
+                        <span className="text-xs uppercase tracking-[0.22em] text-slate-400">{item.verdict}</span>
+                      </div>
+                      <p className="mt-2 text-sm text-slate-300">{item.notes}</p>
+                      {(item.text_recovery_mode || item.ocr_confidence || item.media_type) && (
+                        <div className="mt-2 flex flex-wrap gap-2 text-xs text-slate-400">
+                          {item.media_type && <span>{item.media_type}</span>}
+                          {item.text_recovery_mode && <span>{item.text_recovery_mode}</span>}
+                          {typeof item.ocr_confidence === "number" && item.ocr_confidence > 0 && (
+                            <span>OCR {Math.round(item.ocr_confidence)}%</span>
+                          )}
+                          {item.vision_used && <Badge label="Vision assist" tone="cyan" />}
+                        </div>
+                      )}
+                    </div>
                   ))}
                 </div>
-                <div className="grid grid-cols-2 gap-2">
-                  <DistortionBar label="Exaggeration" score={surgery.exaggeration_score} />
-                  <DistortionBar label="Context Removal" score={surgery.context_removal_score} />
-                  <DistortionBar label="Cherry Picking" score={surgery.cherry_picking_score} />
-                  <DistortionBar label="Emotional" score={surgery.emotional_manipulation_score} />
-                </div>
               </div>
-            )}
 
-            {activeTab === "timeline" && temporal_analysis && (
-              <div className="space-y-3">
-                <div className="text-xs text-gray-400 space-y-1">
-                  <p>Half-life: {temporal_analysis.truth_half_life}</p>
-                  <p>Freshness: {Math.round((temporal_analysis.freshness_score || 0.5) * 100)}%</p>
-                  {temporal_analysis.freshness_warning && (
-                    <p className="text-amber-400">⚠ {temporal_analysis.freshness_warning}</p>
-                  )}
+              {report.video_intel.length > 0 && (
+                <div className="mt-5 rounded-2xl border border-white/8 bg-black/20 p-4">
+                  <p className="text-xs uppercase tracking-[0.24em] text-slate-500">Video Provenance</p>
+                  <div className="mt-3 space-y-3">
+                    {report.video_intel.map((item) => (
+                      <div key={item.video_source_url} className="rounded-2xl border border-white/8 bg-white/[0.03] p-3">
+                        <div className="flex flex-wrap items-center justify-between gap-3">
+                          <p className="text-sm font-medium text-white">{item.video_title || item.video_source_url}</p>
+                          <span className="text-xs uppercase tracking-[0.22em] text-slate-400">
+                            {item.transcript_available ? "Transcript Ready" : "Transcript Missing"}
+                          </span>
+                        </div>
+                        <div className="mt-2 flex flex-wrap gap-2 text-xs text-slate-400">
+                          <span>{item.video_platform}</span>
+                          <span>{item.video_claim_origin}</span>
+                          {item.transcript_language && <span>{item.transcript_language}</span>}
+                        </div>
+                        {item.extraction_notes.length > 0 && <p className="mt-2 text-sm text-slate-300">{item.extraction_notes.join(" ")}</p>}
+                      </div>
+                    ))}
+                  </div>
                 </div>
-                <TruthTimeline timeline={temporal_analysis.truth_timeline || []} />
+              )}
+            </div>
+          </div>
+
+          <StoryPanel jobId={jobId} report={report} />
+
+          <div className="rounded-3xl border border-slate-800 bg-[linear-gradient(180deg,rgba(10,18,34,0.96),rgba(2,6,23,0.98))] p-5">
+            <p className="text-xs uppercase tracking-[0.3em] text-slate-500">Correction Center</p>
+            <div className="mt-3 flex flex-col gap-4 lg:flex-row lg:items-center lg:justify-between">
+              <div>
+                <h3 className="text-lg font-semibold text-white">Corrected Article And Evidence</h3>
+                <p className="mt-2 max-w-3xl text-sm leading-7 text-slate-300">
+                  Generate one corrected article for the full investigation, with verified corrections and evidence URLs,
+                  whether the case started from text, a URL, image, screenshot, audio, or video.
+                </p>
               </div>
-            )}
+              <button
+                type="button"
+                onClick={handleOpenDebunk}
+                disabled={!jobId || debunkLoading}
+                className="rounded-full border border-cyan-300/30 bg-cyan-300/10 px-5 py-3 text-sm font-semibold text-cyan-100 transition hover:bg-cyan-300/16 disabled:cursor-not-allowed disabled:opacity-60"
+              >
+                {debunkLoading ? "Generating Corrected Article..." : "Get Correct Article With Evidence"}
+              </button>
+            </div>
+            {debunkError && <p className="mt-3 text-sm text-rose-300">{debunkError}</p>}
+          </div>
+        </>
+      )}
+
+      {debunkData && (
+        <DebunkArsenalModal
+          data={debunkData}
+          report={report}
+          isOpen={debunkOpen}
+          onClose={() => setDebunkOpen(false)}
+        />
+      )}
+    </div>
+  );
+}
+
+function Badge({ label, tone }: { label: string; tone: "emerald" | "cyan" | "amber" | "rose" }) {
+  const palette = {
+    emerald: "border-emerald-300/20 bg-emerald-300/10 text-emerald-100",
+    cyan: "border-cyan-300/20 bg-cyan-300/10 text-cyan-100",
+    amber: "border-amber-300/20 bg-amber-300/10 text-amber-100",
+    rose: "border-rose-300/20 bg-rose-300/10 text-rose-100",
+  }[tone];
+
+  return <span className={`rounded-full border px-2 py-1 ${palette}`}>{label}</span>;
+}
+
+function CorrectionPanel({ verdict }: { verdict: ClaimVerdict }) {
+  const [open, setOpen] = useState(false);
+
+  const shouldShow = verdict.verdict === "FALSE" || verdict.verdict === "PARTIALLY TRUE";
+  if (!shouldShow) {
+    return null;
+  }
+
+  const correction =
+    verdict.surgery?.corrected?.trim() ||
+    verdict.decision_reason?.trim() ||
+    "The original claim is not supported strongly enough. Use the linked evidence below for the best-supported correction.";
+
+  const evidenceLinks = Array.from(
+    new Map(
+      verdict.sources
+        .filter((source) => Boolean(source.url))
+        .map((source) => [source.url, source]),
+    ).values(),
+  ).slice(0, 4);
+
+  return (
+    <div className="mt-4 rounded-2xl border border-cyan-300/12 bg-cyan-300/[0.04] p-4">
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <div>
+          <p className="text-xs uppercase tracking-[0.24em] text-cyan-200/65">Correction Assist</p>
+          <p className="mt-1 text-sm text-slate-300">Reveal the best-supported correction and the source URLs behind it.</p>
+        </div>
+        <button
+          type="button"
+          onClick={() => setOpen((current) => !current)}
+          className="rounded-full border border-cyan-300/30 bg-cyan-300/10 px-4 py-2 text-xs font-semibold uppercase tracking-[0.2em] text-cyan-100 transition hover:bg-cyan-300/16"
+        >
+          {open ? "Hide Correction" : "Show Correct Info"}
+        </button>
+      </div>
+
+      {open && (
+        <div className="mt-4 space-y-4">
+          <div className="rounded-2xl border border-white/8 bg-slate-950/65 p-4">
+            <p className="text-xs uppercase tracking-[0.22em] text-slate-500">Corrected Information</p>
+            <p className="mt-2 text-sm leading-6 text-white">{correction}</p>
+          </div>
+
+          <div className="rounded-2xl border border-white/8 bg-slate-950/65 p-4">
+            <p className="text-xs uppercase tracking-[0.22em] text-slate-500">Evidence URLs</p>
+            <div className="mt-3 space-y-3">
+              {evidenceLinks.length === 0 && (
+                <p className="text-sm text-slate-400">No evidence URL is available for this correction yet.</p>
+              )}
+              {evidenceLinks.map((source) => (
+                <a
+                  key={source.url}
+                  href={source.url}
+                  target="_blank"
+                  rel="noreferrer"
+                  className="block rounded-2xl border border-white/8 bg-white/[0.03] p-3 transition hover:border-cyan-300/30 hover:bg-cyan-300/[0.05]"
+                >
+                  <div className="flex flex-wrap items-center justify-between gap-3">
+                    <p className="text-sm font-medium text-white">{source.title || source.domain}</p>
+                    <span className="text-xs uppercase tracking-[0.2em] text-slate-400">{source.stance}</span>
+                  </div>
+                  <p className="mt-2 break-all text-xs text-cyan-200">{source.url}</p>
+                  {source.snippet && <p className="mt-2 text-sm leading-6 text-slate-300">{source.snippet}</p>}
+                </a>
+              ))}
+            </div>
           </div>
         </div>
       )}
@@ -404,17 +325,47 @@ function ClaimCard({ verdict }: { verdict: ClaimVerdict }) {
   );
 }
 
-function DistortionBar({ label, score }: { label: string; score: number }) {
-  const color = score >= 7 ? "bg-red-500" : score >= 4 ? "bg-amber-500" : "bg-green-500";
+function StatCard({
+  label,
+  value,
+  icon,
+  tone,
+}: {
+  label: string;
+  value: string;
+  icon: React.ReactNode;
+  tone: "emerald" | "cyan" | "amber" | "violet";
+}) {
+  const theme = {
+    emerald: "border-emerald-300/20 bg-emerald-300/8 text-emerald-200",
+    cyan: "border-cyan-300/20 bg-cyan-300/8 text-cyan-200",
+    amber: "border-amber-300/20 bg-amber-300/8 text-amber-200",
+    violet: "border-violet-300/20 bg-violet-300/8 text-violet-200",
+  }[tone];
+
   return (
-    <div className="text-xs">
-      <div className="flex justify-between text-gray-400 mb-0.5">
-        <span>{label}</span>
-        <span>{score}/10</span>
+    <div className={`rounded-3xl border p-5 ${theme}`}>
+      <div className="flex items-center justify-between">
+        <p className="text-xs uppercase tracking-[0.3em]">{label}</p>
+        {icon}
       </div>
-      <div className="h-1.5 bg-gray-700 rounded-full overflow-hidden">
-        <div className={`h-full rounded-full ${color}`} style={{ width: `${score * 10}%` }} />
-      </div>
+      <p className="mt-4 text-3xl font-semibold text-white">{value}</p>
+    </div>
+  );
+}
+
+function MiniCard({ label, value, tone }: { label: string; value: string; tone: "emerald" | "rose" | "amber" | "slate" }) {
+  const palette = {
+    emerald: "border-emerald-300/20 bg-emerald-300/8",
+    rose: "border-rose-300/20 bg-rose-300/8",
+    amber: "border-amber-300/20 bg-amber-300/8",
+    slate: "border-slate-300/20 bg-slate-300/8",
+  }[tone];
+
+  return (
+    <div className={`rounded-2xl border p-4 ${palette}`}>
+      <p className="text-xs uppercase tracking-[0.22em] text-slate-400">{label}</p>
+      <p className="mt-2 text-2xl font-semibold text-white">{value}</p>
     </div>
   );
 }

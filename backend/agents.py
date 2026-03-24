@@ -9,10 +9,12 @@ from __future__ import annotations
 import asyncio
 import base64
 import json
+import re
 import time
 import traceback
 from typing import Any, Optional
 
+import tools
 from config import (
     GEMINI_API_KEY,
     GROQ_API_KEY,
@@ -37,7 +39,7 @@ LLM_PROVIDER = "none"
 
 GROQ_MODEL_LARGE = "llama-3.3-70b-versatile"
 GROQ_MODEL_FAST = "llama-3.1-8b-instant"
-GROQ_MODEL_VISION = "llama-3.2-11b-vision-preview"
+GROQ_MODEL_VISION = "meta-llama/llama-4-scout-17b-16e-instruct"
 
 if GROQ_API_KEY:
     try:
@@ -64,6 +66,514 @@ if LLM_PROVIDER == "none":
 _groq_semaphore = asyncio.Semaphore(3)
 _last_groq_call = 0.0
 GROQ_DELAY = 2.5
+
+
+_SHORT_CLAIM_PREFIXES = [
+    "is it true that",
+    "is this true that",
+    "fact check",
+    "verify whether",
+    "verify if",
+    "check if",
+    "can you verify",
+]
+
+_SPORTS_TEAM_ALIASES = {
+    "rcb": "Royal Challengers Bengaluru",
+    "csk": "Chennai Super Kings",
+    "mi": "Mumbai Indians",
+    "kkr": "Kolkata Knight Riders",
+    "srh": "Sunrisers Hyderabad",
+    "pbks": "Punjab Kings",
+    "rr": "Rajasthan Royals",
+    "dc": "Delhi Capitals",
+}
+
+_FACT_CHECK_DOMAINS = {"snopes.com", "factcheck.org", "politifact.com"}
+_OFFICIAL_DOMAIN_HINTS = {
+    "sports": {"iplt20.com", "royalchallengers.com", "icc-cricket.com", "bcci.tv", "fifa.com", "uefa.com", "nba.com", "nfl.com", "mlb.com", "nhl.com"},
+    "politics": {"eci.gov.in", "eci.gov", "parliament.uk", "congress.gov", "whitehouse.gov"},
+    "health": {"who.int", "cdc.gov", "nih.gov", "pubmed.ncbi.nlm.nih.gov", "nejm.org", "thelancet.com", "bmj.com"},
+    "finance": {"sec.gov", "imf.org", "worldbank.org", "bseindia.com", "nseindia.com"},
+}
+_SOURCE_TYPE_WEIGHT = {
+    "official": 5,
+    "independent_high_authority": 4,
+    "fact_checker": 3,
+    "secondary": 2,
+    "user_generated": 1,
+}
+_SUPPORT_PHRASES = (
+    "confirmed",
+    "official",
+    "won",
+    "winner",
+    "victory",
+    "announced",
+    "approved",
+    "reported",
+    "champion",
+    "beat",
+)
+_CONTRADICT_PHRASES = (
+    "false",
+    "did not",
+    "didn't",
+    "not true",
+    "no evidence",
+    "denied",
+    "deny",
+    "debunked",
+    "misleading",
+    "incorrect",
+    "lost",
+)
+
+
+def _detect_image_mime_type(image_bytes: bytes) -> str:
+    if image_bytes.startswith(b"\x89PNG\r\n\x1a\n"):
+        return "image/png"
+    if image_bytes.startswith(b"\xff\xd8\xff"):
+        return "image/jpeg"
+    if image_bytes[:6] in {b"GIF87a", b"GIF89a"}:
+        return "image/gif"
+    if image_bytes.startswith(b"RIFF") and image_bytes[8:12] == b"WEBP":
+        return "image/webp"
+    return "image/jpeg"
+
+
+def _normalize_short_claim_text(text: str) -> str:
+    cleaned = re.sub(r"\s+", " ", text.strip())
+    cleaned = cleaned.strip(" \"'")
+    cleaned = cleaned.rstrip("?.!")
+    lowered = cleaned.lower()
+
+    for prefix in _SHORT_CLAIM_PREFIXES:
+        if lowered.startswith(prefix):
+            cleaned = cleaned[len(prefix):].strip(" ,:-")
+            lowered = cleaned.lower()
+            break
+
+    if cleaned.lower().startswith("did "):
+        cleaned = cleaned[4:].strip()
+    elif cleaned.lower().startswith("was "):
+        cleaned = cleaned[4:].strip()
+    elif cleaned.lower().startswith("were "):
+        cleaned = cleaned[5:].strip()
+    elif cleaned.lower().startswith("is "):
+        cleaned = cleaned[3:].strip()
+
+    return cleaned[0].upper() + cleaned[1:] if cleaned else text.strip()
+
+
+def _should_force_single_claim(text: str) -> bool:
+    compact = re.sub(r"\s+", " ", text.strip())
+    if not compact:
+        return False
+    if len(compact) <= 140 and compact.count(".") <= 1 and compact.count("\n") <= 1:
+        return True
+    lowered = compact.lower()
+    if len(compact) <= 220 and any(token in lowered for token in [" won ", " winner ", " champion ", " final ", " ipl ", " world cup "]):
+        return True
+    return False
+
+
+def _build_single_claim(text: str) -> list[dict]:
+    claim_text = _normalize_short_claim_text(text)
+    markers = detect_temporal_markers(claim_text)
+    category = "temporal" if markers.get("is_temporal") else "factual"
+    if re.search(r"\b(win|won|winner|champion|title|final|defeated)\b", claim_text, re.IGNORECASE):
+        category = "temporal" if re.search(r"\b20\d{2}\b", claim_text) else "comparative"
+    return [{
+        "id": 1,
+        "text": claim_text,
+        "category": category,
+        "depends_on": [],
+        "is_temporal": markers.get("is_temporal", False) or bool(re.search(r"\b20\d{2}\b", claim_text)),
+        "temporal_context": next((m.get("text") for m in markers.get("markers_found", []) if m.get("text")), None),
+    }]
+
+
+def _generate_search_queries_heuristic(claim: str) -> list[str]:
+    cleaned = _normalize_short_claim_text(claim)
+    lowered = cleaned.lower()
+    domain = classify_claim_domain(cleaned)
+    queries = [cleaned]
+
+    expanded = cleaned
+    for alias, full_name in _SPORTS_TEAM_ALIASES.items():
+        expanded = re.sub(rf"\b{alias}\b", full_name, expanded, flags=re.IGNORECASE)
+
+    year_match = re.search(r"\b(20\d{2})\b", cleaned)
+    year = year_match.group(1) if year_match else ""
+
+    if any(term in lowered for term in ["ipl", "cricket", "t20", "final", "winner", "won", "champion"]):
+        if expanded != cleaned:
+            queries.append(expanded)
+        if year:
+            queries.append(f"{expanded} official result")
+            queries.append(f"IPL {year} final official winner")
+        else:
+            queries.append(f"{expanded} official result")
+        queries.append(f"{expanded} fact check")
+        return list(dict.fromkeys(q for q in queries if q))
+
+    if domain == "politics":
+        queries.extend([
+            f"{cleaned} official government statement",
+            f"{cleaned} site:.gov",
+            f"{cleaned} fact check",
+        ])
+        return list(dict.fromkeys(q for q in queries if q))
+
+    if domain == "health":
+        queries.extend([
+            f"{cleaned} WHO OR CDC",
+            f"{cleaned} peer reviewed",
+            f"{cleaned} fact check",
+        ])
+        return list(dict.fromkeys(q for q in queries if q))
+
+    if domain == "finance":
+        queries.extend([
+            f"{cleaned} official filing",
+            f"{cleaned} regulator data",
+            f"{cleaned} fact check",
+        ])
+        return list(dict.fromkeys(q for q in queries if q))
+
+    queries.append(f"{cleaned} official")
+    if year:
+        queries.append(f"{cleaned} {year} official")
+    queries.append(f"{cleaned} fact check")
+    return list(dict.fromkeys(q for q in queries if q))
+
+
+def llm_available() -> bool:
+    return LLM_PROVIDER != "none"
+
+
+def vision_available() -> bool:
+    return LLM_PROVIDER == "groq" and _groq_client is not None
+
+
+def get_provider_status() -> dict:
+    return {
+        "llm_provider": LLM_PROVIDER,
+        "llm_available": llm_available(),
+        "groq_configured": bool(GROQ_API_KEY),
+        "gemini_configured": bool(GEMINI_API_KEY),
+        "tavily_configured": bool(TAVILY_API_KEY),
+        "search_provider": "tavily" if TAVILY_API_KEY else "duckduckgo",
+        "deterministic_fallback": True,
+        "vision_available": vision_available(),
+    }
+
+
+async def extract_visual_claims(image_bytes: bytes, media_type_hint: str = "image") -> dict:
+    if not vision_available():
+        return {
+            "media_type": media_type_hint,
+            "headline": "",
+            "source_hint": "",
+            "claims": [],
+            "summary": "",
+            "partial_text": False,
+            "notes": ["Vision extraction unavailable."],
+        }
+
+    prompt = f"""Analyze this {media_type_hint} and extract only visible, verifiable information.
+
+Tasks:
+1. Classify it as one of: screenshot, social_post, news_headline, chart_or_table, poster, photo, video_frame, document.
+2. Recover the most important visible headline or main text if readable.
+3. Detect any visible app, publisher, logo, or source name.
+4. State whether the text appears clipped, partial, blurry, or obstructed.
+5. Extract up to 5 factual claims that should be verified externally.
+
+Return JSON:
+{{
+  "media_type": "screenshot",
+  "headline": "main visible text",
+  "source_hint": "publisher or app",
+  "claims": ["claim 1", "claim 2"],
+  "summary": "short summary of what is visible",
+  "partial_text": true,
+  "notes": ["note 1", "note 2"]
+}}"""
+
+    try:
+        data = await _call_groq_vision(prompt, image_bytes)
+        claims = [str(item).strip() for item in data.get("claims", []) if str(item).strip()]
+        headline = str(data.get("headline", "")).strip()
+        if not claims and headline:
+            claims = [headline]
+        return {
+            "media_type": str(data.get("media_type", media_type_hint)).strip() or media_type_hint,
+            "headline": headline,
+            "source_hint": str(data.get("source_hint", "")).strip(),
+            "claims": claims[:5],
+            "summary": str(data.get("summary", "")).strip(),
+            "partial_text": bool(data.get("partial_text", False)),
+            "notes": [str(note).strip() for note in data.get("notes", []) if str(note).strip()],
+        }
+    except Exception as exc:
+        return {
+            "media_type": media_type_hint,
+            "headline": "",
+            "source_hint": "",
+            "claims": [],
+            "summary": "",
+            "partial_text": False,
+            "notes": [f"Vision extraction failed: {exc}"],
+        }
+
+
+def classify_claim_domain(text: str) -> str:
+    lowered = text.lower()
+    if any(token in lowered for token in ["ipl", "cricket", "match", "won", "winner", "final", "trophy", "goal", "season"]):
+        return "sports"
+    if any(token in lowered for token in ["government", "minister", "president", "election", "parliament", "ban", "law", "supreme court", "democracy", "democratic", "constitution", "republic"]):
+        return "politics"
+    if any(token in lowered for token in ["vaccine", "virus", "hospital", "health", "doctor", "disease", "cancer", "covid"]):
+        return "health"
+    if any(token in lowered for token in ["revenue", "profit", "stock", "shares", "gdp", "inflation", "bank", "upi", "earnings", "tax"]):
+        return "finance"
+    if any(token in lowered for token in ["breaking", "alert", "warning", "tomorrow", "today", "urgent", "earthquake"]):
+        return "breaking_news"
+    return "general"
+
+
+def _source_family(domain: str) -> str:
+    parts = domain.split(".")
+    if len(parts) >= 2:
+        return ".".join(parts[-2:])
+    return domain
+
+
+def _is_official_source(domain: str, claim_domain: str) -> bool:
+    if not domain:
+        return False
+    if domain.endswith(".gov") or domain.endswith(".gov.in") or domain.endswith(".nic.in"):
+        return True
+    return domain in _OFFICIAL_DOMAIN_HINTS.get(claim_domain, set())
+
+
+def _classify_source_type(domain: str, authority: float, claim_domain: str) -> str:
+    if domain in _FACT_CHECK_DOMAINS:
+        return "fact_checker"
+    if _is_official_source(domain, claim_domain):
+        return "official"
+    if authority >= 0.85:
+        return "independent_high_authority"
+    if authority >= 0.55:
+        return "secondary"
+    return "user_generated"
+
+
+def _extract_numbers(text: str) -> set[str]:
+    return set(re.findall(r"\b\d+(?:\.\d+)?%?\b", text))
+
+
+def _score_recency(source: dict) -> float:
+    date_text = (
+        source.get("published_date")
+        or source.get("date")
+        or source.get("scraped_date")
+        or ""
+    )
+    return calculate_freshness_score(date_text) if date_text else 0.5
+
+
+def _deterministic_source_analysis(claim: str, source: dict) -> dict:
+    claim_terms = tools._tokenise(claim)
+    text = " ".join(
+        filter(
+            None,
+            [
+                source.get("title", ""),
+                source.get("content", ""),
+                source.get("raw_content", ""),
+                source.get("snippet", ""),
+            ],
+        )
+    )
+    lowered = text.lower()
+    source_terms = tools._tokenise(text)
+    overlap = len(claim_terms & source_terms)
+    claim_numbers = _extract_numbers(claim)
+    source_numbers = _extract_numbers(text)
+
+    support_score = 0.0
+    contradict_score = 0.0
+
+    if overlap >= max(2, min(5, len(claim_terms) // 3 or 1)):
+        support_score += 1.5
+    if claim_numbers and claim_numbers <= source_numbers:
+        support_score += 1.0
+    elif claim_numbers and source_numbers and claim_numbers != source_numbers:
+        contradict_score += 1.0
+
+    if any(phrase in lowered for phrase in _SUPPORT_PHRASES):
+        support_score += 1.0
+    if any(phrase in lowered for phrase in _CONTRADICT_PHRASES):
+        contradict_score += 1.5
+
+    if any(term in claim.lower() for term in ["won", "winner", "champion"]) and any(term in lowered for term in ["lost", "defeat", "did not win"]):
+        contradict_score += 1.5
+
+    if support_score == 0 and contradict_score == 0:
+        stance = "neutral"
+        strength = "weak"
+    elif contradict_score > support_score + 0.5:
+        stance = "contradicts"
+        strength = "strong" if contradict_score >= 2.5 else "moderate"
+    elif support_score > contradict_score + 0.5:
+        stance = "supports"
+        strength = "strong" if support_score >= 2.5 else "moderate"
+    else:
+        stance = "neutral"
+        strength = "weak"
+
+    snippet = (source.get("content") or source.get("raw_content") or source.get("snippet") or "")[:500]
+    return {
+        "stance": stance,
+        "strength": strength,
+        "relevant_excerpt": snippet,
+        "reasoning": "Deterministic evidence analysis fallback",
+    }
+
+
+async def _llm_source_analyses(claim: str, sources: list[dict]) -> dict | None:
+    if not llm_available() or not sources:
+        return None
+
+    source_descs = []
+    for idx, src in enumerate(sources):
+        content = (src.get("content", "") or src.get("raw_content", "") or src.get("snippet", ""))[:1200]
+        source_descs.append(
+            f"SOURCE {idx}:\n"
+            f"Title: {src.get('title', 'Unknown')}\n"
+            f"URL: {src.get('url', 'Unknown')}\n"
+            f"Source type: {src.get('source_type', 'unknown')}\n"
+            f"Authority: {src.get('authority_score', 0.35):.2f}\n"
+            f"Content: {content}"
+        )
+
+    prompt = f"""You are an evidence analyst. For the claim below, classify each source as SUPPORTS, CONTRADICTS, or NEUTRAL.
+
+CLAIM: "{claim}"
+
+Rules:
+- Prefer exact factual agreement over vague relatedness.
+- If a source says there is not enough evidence, classify as NEUTRAL.
+- Different numbers or opposite outcomes are CONTRADICTIONS.
+- Return JSON only.
+
+SOURCES:
+{chr(10).join(source_descs)}
+
+Return:
+{{
+  "source_analyses": [
+    {{
+      "source_index": 0,
+      "stance": "supports",
+      "strength": "strong",
+      "relevant_excerpt": "...",
+      "reasoning": "..."
+    }}
+  ],
+  "reasoning": "overall reasoning"
+}}"""
+
+    try:
+        return await _call_llm_json(prompt, use_fast_model=True)
+    except Exception:
+        return None
+
+
+async def normalize_search_results(claim: str, sources: list[dict], verification_mode: str = "deep") -> list[dict]:
+    if not sources:
+        return []
+
+    claim_domain = classify_claim_domain(claim)
+    scrape_count = {"fast": 2, "balanced": 3, "deep": 5}.get(verification_mode, 3)
+    normalized: list[dict] = []
+    seen_urls: set[str] = set()
+
+    for source in sources:
+        url = source.get("url", "")
+        if not url or url in seen_urls:
+            continue
+        seen_urls.add(url)
+        domain = extract_domain(url)
+        authority = score_source_authority(url)
+        normalized.append(
+            {
+                **source,
+                "domain": domain,
+                "authority_score": round(authority, 2),
+                "source_family": _source_family(domain),
+                "source_type": _classify_source_type(domain, authority, claim_domain),
+                "search_provider": source.get("search_provider", ""),
+            }
+        )
+
+    normalized.sort(
+        key=lambda item: (
+            _SOURCE_TYPE_WEIGHT.get(item.get("source_type", "user_generated"), 0),
+            item.get("authority_score", 0),
+        ),
+        reverse=True,
+    )
+
+    async def enrich(item: dict) -> dict:
+        enriched = dict(item)
+        try:
+            scraped = await tools.scrape_url(item["url"])
+        except Exception:
+            scraped = {}
+        if scraped.get("text"):
+            enriched["content"] = scraped.get("text", "")
+            enriched["snippet"] = scraped.get("meta", "") or scraped.get("text", "")[:500]
+            enriched["scraped_date"] = scraped.get("date", "")
+            enriched["title"] = scraped.get("title", "") or enriched.get("title", "")
+        return enriched
+
+    enriched_sources: list[dict] = []
+    if normalized:
+        leading = await asyncio.gather(*[enrich(item) for item in normalized[:scrape_count]])
+        enriched_sources.extend(leading)
+        enriched_sources.extend(normalized[scrape_count:])
+
+    deduped: list[dict] = []
+    for source in enriched_sources:
+        duplicate = False
+        text = source.get("content") or source.get("raw_content") or source.get("snippet", "")
+        for existing in deduped:
+            if source.get("url") == existing.get("url"):
+                duplicate = True
+                break
+            if source.get("source_family") == existing.get("source_family"):
+                sim = tools.calculate_text_similarity(
+                    text[:1200],
+                    (existing.get("content") or existing.get("raw_content") or existing.get("snippet", ""))[:1200],
+                )
+                if sim >= 0.82:
+                    duplicate = True
+                    break
+        if not duplicate:
+            deduped.append(source)
+
+    family_seen: set[str] = set()
+    for source in deduped:
+        family = source.get("source_family", "")
+        source["is_independent"] = family not in family_seen
+        family_seen.add(family)
+        source["recency_score"] = round(_score_recency(source), 3)
+
+    return deduped[:8]
 
 
 # ═══════════════════════════════════════════════════════════════════════════════
@@ -175,6 +685,7 @@ async def _call_groq_text(prompt: str, use_fast_model: bool = False, retries: in
 
 async def _call_groq_vision(prompt: str, image_bytes: bytes, retries: int = 3) -> dict:
     b64_image = base64.b64encode(image_bytes).decode("utf-8")
+    mime_type = _detect_image_mime_type(image_bytes)
     last_exc = None
     for attempt in range(retries):
         try:
@@ -187,7 +698,7 @@ async def _call_groq_vision(prompt: str, image_bytes: bytes, retries: int = 3) -
                         "role": "user",
                         "content": [
                             {"type": "text", "text": prompt + "\n\nReturn valid JSON."},
-                            {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{b64_image}"}},
+                            {"type": "image_url", "image_url": {"url": f"data:{mime_type};base64,{b64_image}"}},
                         ],
                     }],
                     response_format={"type": "json_object"},
@@ -257,6 +768,9 @@ _call_gemini_json_compat = _call_llm_json
 # ═══════════════════════════════════════════════════════════════════════════════
 
 async def extract_claims(text: str) -> list[dict]:
+    if _should_force_single_claim(text):
+        return _build_single_claim(text)
+
     prompt = f"""You are an expert fact-checker and logical analyst. Your task is to extract every verifiable factual statement from the text below and map logical dependencies between claims.
 
 Think step by step:
@@ -346,6 +860,8 @@ Extract between 1 and 15 claims maximum."""
 # ═══════════════════════════════════════════════════════════════════════════════
 
 async def generate_search_queries(claim: str) -> list[str]:
+    heuristic_queries = _generate_search_queries_heuristic(claim)
+
     prompt = f"""Generate 3 diverse search queries to verify or refute this claim:
 "{claim}"
 
@@ -357,134 +873,222 @@ Return JSON: {{"queries": ["query1", "query2", "query3"]}}"""
 
     try:
         data = await _call_llm_json(prompt, use_fast_model=True)
-        queries = data.get("queries", data if isinstance(data, list) else [claim])
-        return [str(q) for q in queries[:3]]
+        queries = data.get("queries", data if isinstance(data, list) else heuristic_queries)
+        combined = heuristic_queries[:4] + [str(q) for q in queries[:3]]
+        return list(dict.fromkeys(q.strip() for q in combined if str(q).strip()))[:4]
     except Exception:
-        return [claim, f"{claim} official data", f"{claim} fact check"]
+        return heuristic_queries[:4]
 
 
 # ═══════════════════════════════════════════════════════════════════════════════
 # AGENT 3: Claim Verification with Enhanced Bayesian Updating
 # ═══════════════════════════════════════════════════════════════════════════════
 
-async def verify_claim_with_evidence(claim: str, sources: list[dict]) -> dict:
-    if not sources:
+async def verify_claim_with_evidence(claim: str, sources: list[dict], verification_mode: str = "deep") -> dict:
+    normalized_sources = await normalize_search_results(claim, sources, verification_mode=verification_mode)
+    provider_status = get_provider_status()
+    source_providers = sorted({src.get("search_provider", "") for src in normalized_sources if src.get("search_provider")})
+    search_provider = " + ".join(source_providers) if source_providers else provider_status["search_provider"]
+    llm_result = await _llm_source_analyses(claim, normalized_sources)
+
+    if not normalized_sources:
         return {
-            "verdict": "UNVERIFIABLE", "confidence": 0.5,
-            "bayesian_trail": [], "sources": [],
-            "gemini_reasoning": "No sources found to verify this claim.",
+            "verdict": "UNVERIFIABLE",
+            "confidence": 0.38,
+            "bayesian_trail": [],
+            "sources": [],
+            "gemini_reasoning": "No reliable sources found to verify this claim.",
             "consensus": {
-                "support_pct": 0, "contradict_pct": 0, "neutral_pct": 100,
-                "consensus_level": "No sources", "weighted_support": 0,
-                "weighted_contradict": 0, "independent_sources_used": 0,
+                "support_pct": 0,
+                "contradict_pct": 0,
+                "neutral_pct": 100,
+                "consensus_level": "No sources",
+                "weighted_support": 0,
+                "weighted_contradict": 0,
+                "independent_sources_used": 0,
             },
+            "needs_more_evidence": True,
+            "supporting_sources_count": 0,
+            "contradicting_sources_count": 0,
+            "official_source_used": False,
+            "evidence_tier": "weak",
+            "provider_path": f"{search_provider}->deterministic",
+            "decision_reason": "No sources found; holding verdict as unverifiable.",
         }
 
-    source_descs = []
-    for idx, src in enumerate(sources):
-        content = src.get("content", "") or src.get("raw_content", "")
-        content = content[:800]
-        source_descs.append(
-            f"SOURCE {idx}:\n  Title: {src.get('title', 'Unknown')}\n"
-            f"  URL: {src.get('url', 'Unknown')}\n  Content: {content}"
-        )
-    sources_text = "\n\n".join(source_descs)
-
-    prompt = f"""You are an expert fact-checker performing rigorous evidence analysis.
-
-CLAIM TO VERIFY: "{claim}"
-
-EVIDENCE SOURCES:
-{sources_text}
-
-For EACH source determine:
-a) STANCE: SUPPORT, CONTRADICT, or NEUTRAL
-b) STRENGTH: strong, moderate, weak
-c) RELEVANT_EXCERPT: specific text
-d) REASONING: 1-2 sentences
-
-IMPORTANT: Different numbers = CONTRADICTION.
-
-Return JSON:
-{{
-  "source_analyses": [
-    {{"source_index": 0, "source_url": "...", "stance": "supports", "strength": "strong", "relevant_excerpt": "...", "reasoning": "..."}}
-  ],
-  "initial_assessment": "TRUE",
-  "reasoning": "overall explanation"
-}}"""
-
-    try:
-        result = await _call_llm_json(prompt)
-    except Exception as exc:
-        return {
-            "verdict": "UNVERIFIABLE", "confidence": 0.5,
-            "bayesian_trail": [], "sources": [],
-            "gemini_reasoning": f"LLM analysis failed: {exc}",
-            "consensus": {
-                "support_pct": 0, "contradict_pct": 0, "neutral_pct": 100,
-                "consensus_level": "Analysis failed", "weighted_support": 0,
-                "weighted_contradict": 0, "independent_sources_used": 0,
-            },
-        }
+    analyses_by_index: dict[int, dict] = {}
+    if llm_result:
+        for item in llm_result.get("source_analyses", []):
+            try:
+                analyses_by_index[int(item.get("source_index", -1))] = item
+            except Exception:
+                continue
 
     bayesian_trail = []
     source_evidences = []
-    confidence = 0.5
+    confidence_cursor = 0.5
+    support_weight = 0.0
+    contradict_weight = 0.0
+    neutral_weight = 0.0
+    supporting_sources_count = 0
+    contradicting_sources_count = 0
+    official_support = False
+    official_contradict = False
+    high_quality_support = 0
+    high_quality_contradict = 0
 
-    for analysis in result.get("source_analyses", []):
-        src_idx = analysis.get("source_index", 0)
-        src_url = analysis.get("source_url", "")
-        original = sources[src_idx] if 0 <= src_idx < len(sources) else {}
-        src_url = original.get("url", src_url)
-        domain = extract_domain(src_url)
-        authority = score_source_authority(src_url)
-        raw_stance = analysis.get("stance", "neutral").lower().strip()
-        # Normalize stance values (LLM may return "support" or "supports", etc.)
+    for index, source in enumerate(normalized_sources):
+        analysis = analyses_by_index.get(index) or _deterministic_source_analysis(claim, source)
+        raw_stance = str(analysis.get("stance", "neutral")).lower().strip()
         if raw_stance in ("support", "supports", "supporting", "confirm", "confirms", "true"):
             stance = "supports"
         elif raw_stance in ("contradict", "contradicts", "contradicting", "refute", "refutes", "deny", "denies", "false"):
             stance = "contradicts"
         else:
             stance = "neutral"
-        strength = analysis.get("strength", "moderate").lower()
-        strength_multiplier = {"strong": 1.0, "moderate": 0.6, "weak": 0.3}.get(strength, 0.5)
-        effective_authority = authority * strength_multiplier
-        prior = confidence
-        if stance == "supports":
-            confidence = confidence + (1 - confidence) * effective_authority * 0.4
-        elif stance == "contradicts":
-            confidence = confidence - confidence * effective_authority * 0.4
-        confidence = max(0.01, min(0.99, confidence))
-        bayesian_trail.append({
-            "source": domain or src_url[:40], "authority": round(authority, 2),
-            "stance": stance, "strength": strength,
-            "effective_authority": round(effective_authority, 2),
-            "prior": round(prior, 4), "posterior": round(confidence, 4),
-        })
-        source_evidences.append({
-            "url": src_url, "domain": domain, "title": original.get("title", ""),
-            "snippet": analysis.get("relevant_excerpt", "")[:500],
-            "authority_score": round(authority, 2), "stance": stance,
-            "strength": strength, "is_independent": True,
-        })
 
-    if confidence > 0.80:
+        strength = str(analysis.get("strength", "moderate")).lower()
+        strength_multiplier = {"strong": 1.0, "moderate": 0.72, "weak": 0.45}.get(strength, 0.6)
+        type_multiplier = {
+            "official": 1.35,
+            "independent_high_authority": 1.15,
+            "fact_checker": 1.1,
+            "secondary": 0.85,
+            "user_generated": 0.55,
+        }.get(source.get("source_type", "secondary"), 0.75)
+        independence_bonus = 1.0 if source.get("is_independent", True) else 0.75
+        recency_multiplier = 0.8 + (float(source.get("recency_score", 0.5)) * 0.4)
+        effective_authority = min(
+            1.6,
+            float(source.get("authority_score", 0.35))
+            * strength_multiplier
+            * type_multiplier
+            * independence_bonus
+            * recency_multiplier,
+        )
+
+        prior = confidence_cursor
+        if stance == "supports":
+            confidence_cursor = confidence_cursor + (1 - confidence_cursor) * min(0.45, effective_authority * 0.22)
+            support_weight += effective_authority
+            supporting_sources_count += 1
+            if source.get("source_type") == "official":
+                official_support = True
+            if source.get("source_type") in {"official", "independent_high_authority"} and source.get("is_independent", True):
+                high_quality_support += 1
+        elif stance == "contradicts":
+            confidence_cursor = confidence_cursor - confidence_cursor * min(0.45, effective_authority * 0.22)
+            contradict_weight += effective_authority
+            contradicting_sources_count += 1
+            if source.get("source_type") == "official":
+                official_contradict = True
+            if source.get("source_type") in {"official", "independent_high_authority"} and source.get("is_independent", True):
+                high_quality_contradict += 1
+        else:
+            neutral_weight += effective_authority
+        confidence_cursor = max(0.01, min(0.99, confidence_cursor))
+
+        bayesian_trail.append(
+            {
+                "source": source.get("domain") or source.get("url", "")[:40],
+                "authority": round(float(source.get("authority_score", 0.35)), 2),
+                "stance": stance,
+                "strength": strength,
+                "effective_authority": round(effective_authority, 2),
+                "prior": round(prior, 4),
+                "posterior": round(confidence_cursor, 4),
+            }
+        )
+        source_evidences.append(
+            {
+                "url": source.get("url", ""),
+                "domain": source.get("domain", ""),
+                "title": source.get("title", ""),
+                "snippet": str(analysis.get("relevant_excerpt", source.get("snippet", "")))[:500],
+                "authority_score": round(float(source.get("authority_score", 0.35)), 2),
+                "stance": stance,
+                "strength": strength,
+                "is_independent": bool(source.get("is_independent", True)),
+                "source_type": source.get("source_type", "secondary"),
+                "source_family": source.get("source_family", ""),
+                "recency_score": source.get("recency_score", 0.5),
+            }
+        )
+
+    total_weight = support_weight + contradict_weight + neutral_weight
+    needs_more_evidence = (
+        total_weight < 1.0
+        or (support_weight == 0 and contradict_weight == 0)
+        or (
+            not official_support
+            and not official_contradict
+            and high_quality_support < 2
+            and high_quality_contradict < 2
+        )
+    )
+
+    if official_support and contradict_weight <= support_weight * 0.35:
         verdict = "TRUE"
-    elif confidence >= 0.60:
-        verdict = "PARTIALLY TRUE"
-    elif confidence >= 0.40:
-        verdict = "UNVERIFIABLE"
-    else:
+        decision_reason = "An official source supports the claim without meaningful high-quality contradiction."
+    elif high_quality_support >= 2 and contradict_weight <= support_weight * 0.45:
+        verdict = "TRUE"
+        decision_reason = "Two or more independent high-authority sources corroborate the claim."
+    elif official_contradict and support_weight <= contradict_weight * 0.35:
         verdict = "FALSE"
+        decision_reason = "An official source contradicts the claim and supporting evidence is weak."
+    elif high_quality_contradict >= 2 and support_weight <= contradict_weight * 0.45:
+        verdict = "FALSE"
+        decision_reason = "Two or more independent high-authority sources contradict the claim."
+    elif support_weight > 0 and contradict_weight > 0:
+        verdict = "PARTIALLY TRUE"
+        decision_reason = "The evidence is mixed: there is a stable factual core but conflicting detail."
+    elif needs_more_evidence:
+        verdict = "UNVERIFIABLE"
+        decision_reason = "The retrieved evidence is too weak or low quality to support a stable verdict."
+    elif support_weight > contradict_weight and support_weight > 0:
+        verdict = "PARTIALLY TRUE"
+        decision_reason = "Evidence leans supportive but does not meet the threshold for a full true verdict."
+    elif contradict_weight > support_weight and contradict_weight > 0:
+        verdict = "PARTIALLY TRUE"
+        decision_reason = "Evidence leans contradictory but is not strong enough for a full false verdict."
+    else:
+        verdict = "UNVERIFIABLE"
+        decision_reason = "The evidence remained inconclusive after normalization."
+
+    evidence_tier = "weak"
+    if official_support or official_contradict:
+        evidence_tier = "official"
+    elif high_quality_support >= 2 or high_quality_contradict >= 2:
+        evidence_tier = "multi_high_authority"
+    elif total_weight >= 1.25:
+        evidence_tier = "mixed"
+
+    dominant_weight = max(support_weight, contradict_weight)
+    agreement = (dominant_weight / total_weight) if total_weight else 0.0
+    if verdict in {"TRUE", "FALSE"}:
+        confidence = min(0.97, max(0.72, 0.62 + (dominant_weight * 0.18) + (agreement * 0.12)))
+    elif verdict == "PARTIALLY TRUE":
+        confidence = min(0.82, max(0.56, 0.5 + agreement * 0.18))
+    else:
+        confidence = min(0.62, max(0.36, 0.34 + (min(total_weight, 1.0) * 0.18)))
 
     consensus = calculate_weighted_consensus(source_evidences)
+    provider_path = f"{search_provider}->{LLM_PROVIDER if llm_result else 'deterministic'}"
 
     return {
-        "verdict": verdict, "confidence": round(confidence, 4),
-        "bayesian_trail": bayesian_trail, "sources": source_evidences,
-        "gemini_reasoning": result.get("reasoning", ""),
+        "verdict": verdict,
+        "confidence": round(confidence, 4),
+        "bayesian_trail": bayesian_trail,
+        "sources": source_evidences,
+        "gemini_reasoning": (llm_result or {}).get("reasoning", "Structured evidence verdict"),
         "consensus": consensus,
+        "needs_more_evidence": needs_more_evidence,
+        "supporting_sources_count": supporting_sources_count,
+        "contradicting_sources_count": contradicting_sources_count,
+        "official_source_used": official_support or official_contradict,
+        "evidence_tier": evidence_tier,
+        "provider_path": provider_path,
+        "decision_reason": decision_reason,
     }
 
 
@@ -1113,6 +1717,23 @@ Return JSON:
 # ═══════════════════════════════════════════════════════════════════════════════
 
 async def generate_debunk_arsenal(original_text: str, report: dict) -> dict:
+    context_parts: list[str] = []
+    if original_text.strip():
+        context_parts.append(f"ORIGINAL INPUT:\n{original_text[:2500]}")
+    if report.get("input_url"):
+        context_parts.append(f"SOURCE URL:\n{report.get('input_url')}")
+    if report.get("video_url"):
+        context_parts.append(f"VIDEO URL:\n{report.get('video_url')}")
+    if report.get("summary"):
+        context_parts.append(f"VERIFICATION SUMMARY:\n{report.get('summary')[:1200]}")
+    if report.get("media_forensics"):
+        media_notes = "\n".join(
+            f"- {item.get('name', 'media')}: {item.get('notes', '')[:180]}"
+            for item in report.get("media_forensics", [])[:4]
+        )
+        if media_notes:
+            context_parts.append(f"MEDIA CONTEXT:\n{media_notes}")
+
     verdicts_text = "\n".join(
         f"[{v.get('verdict', '')}] {v.get('claim', {}).get('text', '')[:80]}"
         for v in report.get("verdicts", [])
@@ -1124,15 +1745,42 @@ async def generate_debunk_arsenal(original_text: str, report: dict) -> dict:
             corrections_text += f"- Original: {surgery.get('original', '')[:60]}\n"
             corrections_text += f"  Corrected: {surgery.get('corrected', '')[:60]}\n"
 
+    evidence_lines: list[str] = []
+    seen_urls: set[str] = set()
+    for verdict in report.get("verdicts", []):
+        claim_text = verdict.get("claim", {}).get("text", "")[:90]
+        for source in verdict.get("sources", [])[:4]:
+            url = source.get("url", "")
+            if not url or url in seen_urls:
+                continue
+            seen_urls.add(url)
+            evidence_lines.append(
+                f"- Claim: {claim_text}\n"
+                f"  Source: {source.get('title') or source.get('domain') or 'source'}\n"
+                f"  URL: {url}\n"
+                f"  Stance: {source.get('stance', 'neutral')}\n"
+                f"  Snippet: {(source.get('snippet') or '')[:180]}"
+            )
+            if len(evidence_lines) >= 8:
+                break
+        if len(evidence_lines) >= 8:
+            break
+
+    article_context = "\n\n".join(context_parts) if context_parts else "No original text supplied. Build the corrected article from the verified claims and evidence."
+
     prompt = f"""Create a complete debunking toolkit.
 
-ARTICLE: {original_text[:2000]}
+CASE CONTEXT:
+{article_context}
 
 VERDICTS:
 {verdicts_text}
 
 CORRECTIONS:
 {corrections_text if corrections_text else "No corrections yet"}
+
+EVIDENCE:
+{chr(10).join(evidence_lines) if evidence_lines else "No evidence URLs available"}
 
 Return JSON:
 {{
@@ -1160,8 +1808,15 @@ Return JSON:
         return data
     except Exception as exc:
         print(f"[generate_debunk_arsenal] Error: {exc}")
+        fallback_article = original_text.strip() or report.get("summary", "").strip()
+        if not fallback_article:
+            corrected_claims = [
+                f"- {v.get('surgery', {}).get('corrected') or v.get('claim', {}).get('text', '')}: {v.get('verdict', 'UNVERIFIABLE')}"
+                for v in report.get("verdicts", [])[:8]
+            ]
+            fallback_article = "Verified correction summary:\n" + ("\n".join(corrected_claims) if corrected_claims else "No corrected findings available yet.")
         return {
-            "corrected_article": original_text, "changes_made": [],
+            "corrected_article": fallback_article, "changes_made": [],
             "twitter_thread": [], "whatsapp_forward": "",
             "linkedin_post": "", "truth_card_data": {"verified_by": "VERITAS AI"},
             "report_email_template": "",
@@ -1224,7 +1879,7 @@ async def detect_language(text: str) -> str:
         return "en"
 
 
-async def generate_summary(report_data: dict) -> str:
+def build_structured_summary(report_data: dict) -> str:
     verdicts = report_data.get("verdicts", [])
     t = sum(1 for v in verdicts if v.get("verdict") == "TRUE")
     f = sum(1 for v in verdicts if v.get("verdict") == "FALSE")
@@ -1232,24 +1887,46 @@ async def generate_summary(report_data: dict) -> str:
     u = sum(1 for v in verdicts if v.get("verdict") == "UNVERIFIABLE")
     score = report_data.get("overall_accuracy_score", 0)
     cascade_count = sum(1 for v in verdicts if v.get("cascade_warning"))
+
+    if len(verdicts) == 1:
+        verdict = verdicts[0]
+        claim_text = verdict.get("claim", {}).get("text", "").strip()
+        label = verdict.get("verdict", "UNVERIFIABLE")
+        decision_reason = verdict.get("decision_reason", "")
+        if label == "TRUE":
+            return f'True: "{claim_text}" is supported by high-quality evidence. {decision_reason}'.strip()
+        if label == "FALSE":
+            return f'False: "{claim_text}" is contradicted by stronger evidence. {decision_reason}'.strip()
+        if label == "PARTIALLY TRUE":
+            return f'Partially true: "{claim_text}" has some support, but important details need qualification. {decision_reason}'.strip()
+        return f'Unverifiable: VERITAS could not confirm "{claim_text}" with strong enough evidence. {decision_reason}'.strip()
+
+    summary = f"VERITAS checked {len(verdicts)} claims: {t} true, {f} false, {p} partially true, and {u} unverifiable."
+    summary += f" Overall accuracy score: {score:.1f}%."
+    if cascade_count >= 2:
+        summary += f" {cascade_count} downstream claims were affected by upstream verification failures."
+    if f:
+        top_false = next((v for v in verdicts if v.get("verdict") == "FALSE"), None)
+        if top_false:
+            summary += f' Key false claim: "{top_false.get("claim", {}).get("text", "")[:120]}".'
+    return summary.strip()
+
+
+async def generate_summary(report_data: dict) -> str:
+    structured_summary = build_structured_summary(report_data)
+    if not llm_available():
+        return structured_summary
+
     prompt = (
-        f"Write a concise 2-3 sentence fact-check summary. "
-        f"{len(verdicts)} claims: {t} true, {f} false, {p} partial, {u} unverifiable. "
-        f"Accuracy: {score:.1f}%."
+        "Rewrite this fact-check summary in 2-3 direct sentences. "
+        "Do not change the meaning or introduce new facts.\n\n"
+        f"SUMMARY:\n{structured_summary}"
     )
-    if cascade_count:
-        prompt += f" {cascade_count} cascade failures."
-    if f > 0:
-        false_texts = "; ".join(
-            v.get("claim", {}).get("text", "")[:40]
-            for v in verdicts if v.get("verdict") == "FALSE"
-        )
-        prompt += f" False claims: {false_texts}"
-    prompt += " Be direct."
     try:
-        return await _call_llm_text(prompt, use_fast_model=True)
+        polished = await _call_llm_text(prompt, use_fast_model=True)
+        return polished.strip() if polished.strip() else structured_summary
     except Exception:
-        return f"Verified {len(verdicts)} claims: {t} true, {f} false, {p} partial, {u} unverifiable. Accuracy: {score:.1f}%."
+        return structured_summary
 
 
 # ═══════════════════════════════════════════════════════════════════════════════
